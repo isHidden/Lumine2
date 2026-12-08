@@ -531,6 +531,24 @@ def _decode_image(data_url: str) -> tuple[bytes, bool]:
     return raw, is_jpeg
 
 
+def _decode_image_tensor(raw: bytes, is_jpeg: bool) -> torch.Tensor:
+    global _tv_decode_jpeg
+    decoder = _tv_decode_jpeg
+    if is_jpeg and decoder is not None:
+        try:
+            image = decoder(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+        except RuntimeError as exc:
+            if "not compiled with libjpeg support" not in str(exc):
+                raise
+            _tv_decode_jpeg = None
+        else:
+            if image.shape[0] == 3:
+                return image.unsqueeze(0)
+    with Image.open(io.BytesIO(raw)) as image:
+        pixels = np.array(image.convert("RGB"))
+    return torch.from_numpy(pixels).permute(2, 0, 1).unsqueeze(0)
+
+
 def _measure_system_prefix(system_content: str) -> int:
     with_sys = _processor.apply_chat_template(
         [{"role": "system", "content": system_content}, {"role": "user", "content": "x"}],
@@ -571,14 +589,7 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
         if cur_image is None:
             return None
         raw, is_jpeg = cur_image
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t_raw = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
-            t = t_raw.unsqueeze(0) if t_raw.shape[0] == 3 else None
-        else:
-            t = None
-        if t is None:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
+        t = _decode_image_tensor(raw, is_jpeg)
         h, w = t.shape[-2:]
         rh, rw = _smart_resize(
             h, w, factor=_ps * _ms,
@@ -627,11 +638,7 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
         _predecoded_tls.entry = None
         t, rh, rw = pre["t_cpu"], pre["rh"], pre["rw"]
     else:
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8)).unsqueeze(0)
-        else:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t   = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)   # [1,C,H,W] u8
+        t = _decode_image_tensor(raw, is_jpeg)
         h, w   = t.shape[-2:]
         rh, rw = _smart_resize(h, w, factor=_ps * _ms,
                                min_pixels=_ip.size["shortest_edge"],

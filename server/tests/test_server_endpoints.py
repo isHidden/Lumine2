@@ -285,13 +285,31 @@ class EndpointTests(unittest.TestCase):
 
 
 class ImageDecodeTests(unittest.TestCase):
+    def test_jpeg_falls_back_when_torchvision_has_no_libjpeg(self):
+        ns = load_server()
+        decoder = Mock(side_effect=RuntimeError("decode_jpeg: torchvision not compiled with libjpeg support"))
+        ns["_tv_decode_jpeg"] = decoder
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 6), (32, 64, 128)).save(buf, format="JPEG")
+        raw = buf.getvalue()
+        expected = torch.from_numpy(np.array(Image.open(io.BytesIO(raw)).convert("RGB"))).permute(2, 0, 1).unsqueeze(0)
+
+        self.assertTrue(torch.equal(ns["_decode_image_tensor"](raw, True), expected))
+        self.assertTrue(torch.equal(ns["_decode_image_tensor"](raw, True), expected))
+        decoder.assert_called_once()
+
     def test_torchvision_jpeg_decode_matches_pil(self):
         img_path = REPO / "tests" / "test_data" / "screenshots" / "corridor.png"
         pil = Image.open(img_path).convert("RGB").resize((1280, 720), Image.LANCZOS)
         buf = io.BytesIO()
         pil.save(buf, format="JPEG", quality=90)
         raw = buf.getvalue()
-        t_tv = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+        try:
+            t_tv = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+        except RuntimeError as exc:
+            if "not compiled with libjpeg support" in str(exc):
+                self.skipTest("torchvision was built without libjpeg")
+            raise
         t_pil = torch.from_numpy(np.asarray(Image.open(io.BytesIO(raw)).convert("RGB")).copy()).permute(2, 0, 1)
         self.assertTrue(torch.equal(t_tv, t_pil))
 
